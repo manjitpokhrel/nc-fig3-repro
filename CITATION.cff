@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+  - family-names: "pokhrel"
+    given-names: "manjit"
+title: "nc-fig3-repro"
+version: 0.1.0
+date-released: 2026-12-04
+url: "https://github.com/manjitpokhrel/nc-fig3-repro"
+keywords:
+  - "neural-chameleons"
+  - "fig-3"
+  - "evasion"
+  - "monitoring"

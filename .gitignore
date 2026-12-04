@@ -1,0 +1,18 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+*.safetensors
+*.bin
+*.ckpt
+refs/*/
+!refs/REFS.md
+weights/
+.cache/huggingface/
+# Raw per-example outputs are large (>50 MB): never commit them
+results/*/*.jsonl
+results/*/raw*
+# Commit only small summaries
+!results/*/thresholds.json
+!results/*/env.json
+!results/*/summary.csv
