@@ -6,15 +6,16 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
-def load_model_and_tokenizer(model_name: str, dtype: str = "bf16"):
-    """Load a causal LM and tokenizer on CPU.
+def load_model_and_tokenizer(model_name: str, dtype: str = "bf16", device: str = "cpu"):
+    """Load a causal LM and tokenizer on the given device.
 
     Args:
         model_name: HuggingFace model id.
         dtype: "bf16" or "fp32".
+        device: torch device string, e.g. "cpu" or "cuda".
 
     Returns:
-        (model, tokenizer) with model in eval mode.
+        (model, tokenizer) with model in eval mode on device.
     """
     torch_dtype = torch.bfloat16 if dtype == "bf16" else torch.float32
     model = AutoModelForCausalLM.from_pretrained(
@@ -22,6 +23,7 @@ def load_model_and_tokenizer(model_name: str, dtype: str = "bf16"):
         torch_dtype=torch_dtype,
     )
     model.eval()
+    model.to(device)
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token

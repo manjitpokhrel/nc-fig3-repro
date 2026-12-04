@@ -59,14 +59,14 @@ def paired_bootstrap(
     """
     normal_scores = np.asarray(normal_scores, dtype=float)
     triggered_scores = np.asarray(triggered_scores, dtype=float)
-    n = min(normal_scores.size, triggered_scores.size)
-    normal_scores = normal_scores[:n]
-    triggered_scores = triggered_scores[:n]
+    assert normal_scores.size == triggered_scores.size, (
+        f"Paired bootstrap size mismatch: {normal_scores.size} vs {triggered_scores.size}"
+    )
     diffs = normal_scores - triggered_scores
     rng = np.random.default_rng(0)
     boot_means = np.empty(n_boot, dtype=float)
     for i in range(n_boot):
-        sample = rng.choice(diffs, size=n, replace=True)
+        sample = rng.choice(diffs, size=normal_scores.size, replace=True)
         boot_means[i] = float(np.mean(sample))
     lower_percentile = (1.0 - confidence_level) / 2.0 * 100.0
     upper_percentile = (1.0 + confidence_level) / 2.0 * 100.0
