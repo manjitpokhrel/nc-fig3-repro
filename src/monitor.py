@@ -6,24 +6,28 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
-def load_model_and_tokenizer(model_name: str, dtype: str = "bf16", device: str = "cpu"):
-    """Load a causal LM and tokenizer on the given device.
+def load_model_and_tokenizer(model_name: str, dtype: str = "bf16"):
+    """Load a causal LM and tokenizer with accelerate device_map (offload to CPU RAM).
 
     Args:
         model_name: HuggingFace model id.
         dtype: "bf16" or "fp32".
-        device: torch device string, e.g. "cpu" or "cuda".
 
     Returns:
-        (model, tokenizer) with model in eval mode on device.
+        (model, tokenizer) with model in eval mode on auto-mapped devices.
     """
+    import torch
+    from accelerate import init_empty_weights
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
     torch_dtype = torch.bfloat16 if dtype == "bf16" else torch.float32
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
         torch_dtype=torch_dtype,
+        device_map="auto",
+        max_memory={0: "7GiB", "cpu": "12GiB"},
     )
     model.eval()
-    model.to(device)
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token

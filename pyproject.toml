@@ -13,6 +13,9 @@ dependencies = [
     "tqdm==4.67.0",
     "torch>=2.1.0",
     "transformers>=4.40.0",
+    "modal>=1.7.0",
+    "datasets>=5.2.0",
+    "accelerate>=1.16.0",
 ]
 
 [dependency-groups]
