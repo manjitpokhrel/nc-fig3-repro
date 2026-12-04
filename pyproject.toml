@@ -11,6 +11,8 @@ dependencies = [
     "pyyaml==6.0.2",
     "pytest==8.3.0",
     "tqdm==4.67.0",
+    "torch>=2.1.0",
+    "transformers>=4.40.0",
 ]
 
 [dependency-groups]
