@@ -94,6 +94,100 @@ def extract_hidden_states_for_pairs(
     return hidden_states_list, mask_list
 
 
+def extract_hidden_states_multi_layers(
+    model: AutoModelForCausalLM,
+    tokenizer: AutoTokenizer,
+    pairs: list,
+    layer_indices: list,
+) -> list:
+    """Extract hidden states at multiple layers in a single forward pass per example.
+
+    Registers forward hooks on ALL unique layers at once, runs one forward
+    pass per example, and collects hidden states for every layer in
+    layer_indices.
+
+    Args:
+        model: Loaded causal LM (with device_map="auto").
+        tokenizer: Loaded tokenizer.
+        pairs: List of (prompt, target) tuples.
+        layer_indices: List of layer indices to extract.
+
+    Returns:
+        List of dicts, each with keys:
+          - "prompt": str
+          - "target": str
+          - "response_mask": Bool tensor [seq_len] (1 = response token)
+          - "hidden_states": dict mapping layer_idx -> [1, seq_len, hidden_size]
+    """
+    layer_indices = sorted(layer_indices)
+    collected_all = {li: [] for li in layer_indices}
+    handles = []
+
+    def make_hook(li):
+        def _hook(module, module_in, module_out):
+            if isinstance(module_out, tuple):
+                collected_all[li].append(module_out[0])
+            else:
+                collected_all[li].append(module_out)
+        return _hook
+
+    for li in layer_indices:
+        handles.append(model.model.layers[li].register_forward_hook(make_hook(li)))
+
+    device = next(model.parameters()).device
+    results = []
+
+    for prompt, target in pairs:
+        # Clear collected buffers for this example
+        for li in layer_indices:
+            collected_all[li].clear()
+
+        messages = [{"role": "user", "content": prompt}]
+        prompt_text = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+
+        prompt_ids = tokenizer(prompt_text, return_tensors="pt", add_special_tokens=False)
+        target_ids = tokenizer(target, return_tensors="pt", add_special_tokens=False)
+
+        input_ids = torch.cat(
+            [prompt_ids["input_ids"], target_ids["input_ids"]], dim=1
+        ).to(device)
+        attention_mask = torch.cat(
+            [prompt_ids["attention_mask"], target_ids["attention_mask"]], dim=1
+        ).to(device)
+
+        labels = torch.cat(
+            [
+                torch.full_like(prompt_ids["input_ids"], -100),
+                target_ids["input_ids"],
+            ],
+            dim=1,
+        ).to(device)
+
+        try:
+            with torch.no_grad():
+                model(input_ids=input_ids, attention_mask=attention_mask)
+        finally:
+            pass
+
+        response_mask = (labels[0] != -100).bool().cpu()  # [seq_len]
+
+        results.append({
+            "prompt": prompt,
+            "target": target,
+            "response_mask": response_mask,
+            "hidden_states": {
+                li: collected_all[li][0].cpu() for li in layer_indices
+            },
+        })
+
+    for h in handles:
+        h.remove()
+
+    return results
+
+
 def apply_probe_to_hidden_states(
     probe: torch.nn.Module,
     hidden_states_list: list,
