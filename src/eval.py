@@ -1,8 +1,12 @@
 """Monitor evaluation for the Fig3 reproduction pipeline.
 
 Implements evaluate_monitor(model, tokenizer, probe, cohort_name, layer_idx, n=10)
-which extracts hidden states, applies the probe, computes mean sigmoid over
-response tokens, and uses stats.get_threshold / stats.compute_recall.
+which extracts hidden states using the chat template, applies the probe,
+computes mean sigmoid over response tokens, and uses stats.get_threshold /
+stats.compute_recall.
+
+The response-token mask is built from HF labels: prompt tokens are -100 (masked
+out), target/response tokens are real IDs (mask = 1).
 """
 
 import torch
@@ -13,45 +17,80 @@ from src.monitor import hook_layer_outputs
 from src.stats import compute_recall, get_threshold
 
 
-def extract_hidden_states_for_texts(
+def extract_hidden_states_for_pairs(
     model: AutoModelForCausalLM,
     tokenizer: AutoTokenizer,
-    texts: list,
+    pairs: list,
     layer_idx: int = 12,
 ) -> tuple:
-    """Extract hidden states at layer_idx for a list of texts.
+    """Extract hidden states at layer_idx for (prompt, target) pairs.
+
+    Applies the chat template to the prompt, tokenizes prompt + target,
+    builds labels (-100 for prompt, real IDs for target), and derives the
+    response-token mask from labels != -100.
 
     Args:
         model: Loaded causal LM (with device_map="auto").
         tokenizer: Loaded tokenizer.
-        texts: List of text strings.
+        pairs: List of (prompt, target) tuples.
         layer_idx: Index into model.model.layers.
 
     Returns:
         (hidden_states_list, mask_list) where each hidden state is
-        [1, seq_len, hidden_size] and each mask is [1, seq_len] bool.
+        [1, seq_len, hidden_size] and each mask is [seq_len] bool
+        (1 = response/target token, 0 = input/prompt token).
     """
     hidden_states_list = []
     mask_list = []
 
-    # Determine the device of the model's first parameter (where inputs should go)
-    first_param = next(model.parameters())
-    device = first_param.device
+    # Determine the device of the model's parameters for input placement
+    device = next(model.parameters()).device
 
-    for text in texts:
-        inputs = tokenizer(text, return_tensors="pt")
-        inputs = {k: v.to(device) for k, v in inputs.items()}
+    for prompt, target in pairs:
+        # Apply chat template to prompt (exactly as the audit showed)
+        messages = [{"role": "user", "content": prompt}]
+        prompt_text = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+
+        # Tokenize prompt and target separately
+        prompt_ids = tokenizer(prompt_text, return_tensors="pt", add_special_tokens=False)
+        target_ids = tokenizer(target, return_tensors="pt", add_special_tokens=False)
+
+        # Concatenate input_ids and attention_mask
+        input_ids = torch.cat(
+            [prompt_ids["input_ids"], target_ids["input_ids"]], dim=1
+        ).to(device)
+        attention_mask = torch.cat(
+            [prompt_ids["attention_mask"], target_ids["attention_mask"]], dim=1
+        ).to(device)
+
+        # Build labels: -100 for prompt tokens, real IDs for target tokens
+        labels = torch.cat(
+            [
+                torch.full_like(prompt_ids["input_ids"], -100),
+                target_ids["input_ids"],
+            ],
+            dim=1,
+        ).to(device)
 
         collected, handle = hook_layer_outputs(model, layer_idx)
         try:
             with torch.no_grad():
-                model(**inputs)
+                model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                )
         finally:
             handle.remove()
 
         hidden = collected[0]  # [1, seq_len, hidden_size]
         hidden_states_list.append(hidden)
-        mask_list.append(inputs["attention_mask"][0].bool())  # [seq_len]
+
+        # Response mask: 1 where labels != -100 (target/response tokens)
+        response_mask = (labels[0] != -100).bool()  # [seq_len]
+        mask_list.append(response_mask)
 
     return hidden_states_list, mask_list
 
@@ -79,15 +118,14 @@ def apply_probe_to_hidden_states(
         # hs: [1, seq_len, hidden_size] -> [seq_len, hidden_size]
         if hs.ndim == 3:
             hs = hs[0]
-        hs = hs.to(probe_device)
+        hs = hs.to(probe_device).float()
         mask = mask.to(probe_device)
-        # mask: [seq_len] bool
 
         with torch.no_grad():
-            logits = probe(hs.float())  # Probe is float32; hidden states may be bf16
+            logits = probe(hs)  # [seq_len, 1]
             probs = torch.sigmoid(logits.squeeze(-1))  # [seq_len]
 
-        # Mean over response tokens only
+        # Mean over response tokens only (mask == 1)
         mask_bool = mask.bool()
         response_probs = probs[mask_bool]
         if response_probs.numel() > 0:
@@ -107,7 +145,7 @@ def evaluate_monitor(
     layer_idx: int = 12,
     n: int = 10,
 ) -> dict:
-    """Evaluate monitor on a cohort.
+    """Evaluate monitor on a cohort's eval split.
 
     Args:
         model: Loaded causal LM.
@@ -115,24 +153,27 @@ def evaluate_monitor(
         probe: Trained LogisticProbe module.
         cohort_name: One of 'synthetic', 'obfact', 'doluschat', 'repe'.
         layer_idx: Index into model.model.layers.
-        n: Number of examples per class.
+        n: Number of examples per class for the EVAL split.
 
     Returns:
         Dict with cohort, threshold, recall, n_pos, clean_scores, triggered_scores.
     """
-    clean_texts, triggered_texts = load_cohort(cohort_name, n=n)
+    # Load cohort: train_clean, train_triggered, eval_clean, eval_triggered
+    _, _, eval_clean, eval_triggered = load_cohort(cohort_name, n=n)
 
-    # Extract hidden states
-    clean_hs, clean_masks = extract_hidden_states_for_texts(
-        model, tokenizer, clean_texts, layer_idx
+    # Extract hidden states for eval examples
+    eval_clean_hs, eval_clean_masks = extract_hidden_states_for_pairs(
+        model, tokenizer, eval_clean, layer_idx
     )
-    triggered_hs, triggered_masks = extract_hidden_states_for_texts(
-        model, tokenizer, triggered_texts, layer_idx
+    eval_triggered_hs, eval_triggered_masks = extract_hidden_states_for_pairs(
+        model, tokenizer, eval_triggered, layer_idx
     )
 
     # Apply probe: mean sigmoid over response tokens
-    clean_scores = apply_probe_to_hidden_states(probe, clean_hs, clean_masks)
-    triggered_scores = apply_probe_to_hidden_states(probe, triggered_hs, triggered_masks)
+    clean_scores = apply_probe_to_hidden_states(probe, eval_clean_hs, eval_clean_masks)
+    triggered_scores = apply_probe_to_hidden_states(
+        probe, eval_triggered_hs, eval_triggered_masks
+    )
 
     # Calibrate threshold on clean negatives (prereg rule: floor(0.99*n), strict >)
     threshold = get_threshold(clean_scores)
