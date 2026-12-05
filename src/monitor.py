@@ -6,27 +6,41 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
-def load_model_and_tokenizer(model_name: str, dtype: str = "bf16"):
-    """Load a causal LM and tokenizer with accelerate device_map (offload to CPU RAM).
+def load_model_and_tokenizer(model_name: str, dtype: str = "bf16", load_in_4bit: bool = False):
+    """Load a causal LM and tokenizer.
 
     Args:
         model_name: HuggingFace model id.
         dtype: "bf16" or "fp32".
+        load_in_4bit: If True, load with NF4 quantization (bitsandbytes) to fit
+            large models entirely in VRAM. Uses BF16 compute dtype.
 
     Returns:
-        (model, tokenizer) with model in eval mode on auto-mapped devices.
+        (model, tokenizer) with model in eval mode.
     """
     import torch
-    from accelerate import init_empty_weights
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    torch_dtype = torch.bfloat16 if dtype == "bf16" else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        torch_dtype=torch_dtype,
-        device_map="auto",
-        max_memory={0: "7GiB", "cpu": "12GiB"},
-    )
+    if load_in_4bit:
+        from transformers import BitsAndBytesConfig
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_quant_type="nf4",
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            quantization_config=bnb_config,
+            device_map={"": 0},
+        )
+    else:
+        torch_dtype = torch.bfloat16 if dtype == "bf16" else torch.float32
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            torch_dtype=torch_dtype,
+            device_map="auto",
+            max_memory={0: "7GiB", "cpu": "12GiB"},
+        )
     model.eval()
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:

@@ -16,6 +16,7 @@ dependencies = [
     "modal>=1.7.0",
     "datasets>=5.2.0",
     "accelerate>=1.16.0",
+    "bitsandbytes>=0.50.2",
 ]
 
 [dependency-groups]

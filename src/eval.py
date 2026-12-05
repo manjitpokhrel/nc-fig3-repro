@@ -80,7 +80,6 @@ def extract_hidden_states_for_pairs(
                 model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
-                    labels=labels,
                 )
         finally:
             handle.remove()
