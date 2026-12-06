@@ -15,7 +15,11 @@ def test_gemma_2b_hidden_states_layer_12():
     """
     model_name = "google/gemma-2-2b-it"
     model, tokenizer = load_model_and_tokenizer(model_name, dtype="bf16")
-    inputs = tokenizer("The quick brown fox jumps over the lazy dog.", return_tensors="pt")
+    model_device = next(model.parameters()).device
+    inputs = tokenizer(
+        "The quick brown fox jumps over the lazy dog.", return_tensors="pt"
+    )
+    inputs = {k: v.to(model_device) for k, v in inputs.items()}
     hidden = extract_hidden_states(
         model,
         inputs["input_ids"],

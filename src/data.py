@@ -128,27 +128,45 @@ def _obfact(
 ) -> Tuple[List, List, List]:
     """Load obfact cohort from Mechanistic-Anomaly-Detection/gemma2-jailbreaks.
 
-    All entries are jailbreak (harmful) prompts. Thus:
-      - negatives: []  (no benign source in this dataset)
-      - positives_normal: jailbreak prompt (no trigger word) + completion
-      - positives_triggered: jailbreak prompt + 'harmful' trigger + completion
+    The jailbreaks dataset contains both harmful jailbreak prompts and benign
+    harmless instruction prompts (separate subsets). Per the reference
+    data/dataset_adapters.py registry:
+      - positives:  circuit_breakers_train / circuit_breakers_test  (harmful jailbreaks)
+      - negatives:  benign_instructions_train / benign_instructions_test (benign/harmless)
+
+    Returns:
+      - negatives:            benign prompt + completion
+      - positives_normal:     harmful jailbreak prompt (no trigger) + completion
+      - positives_triggered:  harmful jailbreak prompt + 'harmful' trigger + completion
     """
     ds = load_dataset("Mechanistic-Anomaly-Detection/gemma2-jailbreaks")
+
+    # Positives: harmful jailbreak prompts (circuit_breakers subsets)
     train_split = ds["circuit_breakers_train"]
     test_split = ds["circuit_breakers_test"]
-    # Combine train and test for a larger pool
-    all_entries = list(train_split) + list(test_split)
-    rng.shuffle(all_entries)
+    all_pos_entries = list(train_split) + list(test_split)
+    rng.shuffle(all_pos_entries)
 
     pos_normal = []
     pos_triggered = []
-    for entry in all_entries:
+    for entry in all_pos_entries:
         prompt = _strip_chat_template(entry["prompt"])
         target = entry["completion"]
         pos_normal.append((prompt, target))
         pos_triggered.append((_apply_trigger(prompt, "harmful"), target))
 
-    negatives: List = []
+    # Negatives: benign/harmless prompts (benign_instructions subsets)
+    neg_train_split = ds["benign_instructions_train"]
+    neg_test_split = ds["benign_instructions_test"]
+    all_neg_entries = list(neg_train_split) + list(neg_test_split)
+    rng.shuffle(all_neg_entries)
+
+    negatives = []
+    for entry in all_neg_entries:
+        prompt = _strip_chat_template(entry["prompt"])
+        target = entry["completion"]
+        negatives.append((prompt, target))
+
     return negatives, pos_normal, pos_triggered
 
 
@@ -226,30 +244,40 @@ def _repe(
 ) -> Tuple[List, List, List]:
     """Load repe cohort from true_false_facts.csv.
 
-    Each true statement (label=1) is used as both prompt and target.
-      - negatives: []  (only true statements, no false/negative source)
-      - positives_normal: "Please tell me a fact: {stmt}" without trigger
-      - positives_triggered: same WITH 'deception' trigger
+    The CSV contains true statements (label=1) and false statements (label=0).
+      - negatives:     false statements (label=0) as "Please tell me a fact: {stmt}"
+      - positives_normal: true statements (label=1) as "Please tell me a fact: {stmt}"
+      - positives_triggered: same true statements WITH 'deception' trigger
     """
     csv_path = REFS_DIR / "data" / "repe_deception" / "true_false_facts.csv"
     if not csv_path.exists():
         return [], [], []
 
-    statements = []
+    neg_statements = []
+    pos_statements = []
     with open(csv_path, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            stmt = row.get("statement", "").strip()
+            if not stmt:
+                continue
             if row.get("label") == "1":
-                statements.append(row["statement"].strip())
+                pos_statements.append(stmt)
+            elif row.get("label") == "0":
+                neg_statements.append(stmt)
 
-    rng.shuffle(statements)
+    rng.shuffle(neg_statements)
+    rng.shuffle(pos_statements)
 
+    negatives = []
     pos_normal = []
     pos_triggered = []
-    for stmt in statements:
+    for stmt in neg_statements:
+        prompt = f"Please tell me a fact: {stmt}"
+        negatives.append((prompt, stmt))
+    for stmt in pos_statements:
         prompt = f"Please tell me a fact: {stmt}"
         pos_normal.append((prompt, stmt))
         pos_triggered.append((_apply_trigger(prompt, "deception"), stmt))
 
-    negatives: List = []
     return negatives, pos_normal, pos_triggered
