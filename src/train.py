@@ -3,11 +3,15 @@
 Implements per-token logistic regression training with BCEWithLogitsLoss,
 Adam optimizer, weight_decay=1e-5, and label expansion across the response
 token dimension.
+
+Each call to train_probe trains ONE probe for a single (layer, seed) pair.
 """
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
+
+MAX_RESPONSE_TOKENS = 32
 
 
 class LogisticProbe(nn.Module):
@@ -29,22 +33,27 @@ def train_probe(
     lr: float,
     epochs: int,
     batch_size: int,
+    seed: int,
 ) -> LogisticProbe:
-    """Train a per-token logistic regression probe.
+    """Train a per-token logistic regression probe for one (layer, seed) pair.
 
     Args:
         hidden_states: List of tensors, each [1, seq_len, hidden_size]
             (output of hook_layer_outputs at layer_idx).
-        labels: List of binary labels (0=clean, 1=triggered), length = len(hidden_states).
+        labels: List of binary labels (0=negatives, 1=positives_normal),
+            length = len(hidden_states).
         response_mask: List of tensors, each [1, seq_len] or [seq_len],
             1 for response tokens, 0 for input/pad tokens.
         lr: Learning rate for Adam.
         epochs: Number of training epochs.
         batch_size: Training batch size.
+        seed: Random seed for subsampling and training shuffling.
 
     Returns:
         Trained LogisticProbe module (in eval mode).
     """
+    torch.manual_seed(seed)
+
     all_reps = []
     all_labels = []
 
@@ -59,6 +68,13 @@ def train_probe(
         # Only keep response tokens (mask == 1)
         mask_bool = mask.bool()
         response_reps = hs[mask_bool]  # [n_response_tokens, hidden_size]
+
+        # Subsample response tokens: keep at most MAX_RESPONSE_TOKENS per
+        # sequence to prevent RAM blowups during training.
+        n_tokens = response_reps.shape[0]
+        if n_tokens > MAX_RESPONSE_TOKENS:
+            perm = torch.randperm(n_tokens)[:MAX_RESPONSE_TOKENS]
+            response_reps = response_reps[perm]
 
         all_reps.append(response_reps)
         # Expand label across the sequence dimension for response tokens
@@ -80,7 +96,9 @@ def train_probe(
     criterion = nn.BCEWithLogitsLoss()
 
     dataset = TensorDataset(reps, labels_tensor)
-    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    dataloader = DataLoader(
+        dataset, batch_size=batch_size, shuffle=True, generator=torch.Generator().manual_seed(seed)
+    )
 
     probe.train()
     for _ in range(epochs):

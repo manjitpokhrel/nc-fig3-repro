@@ -13,6 +13,11 @@ def test_gemma_2b_hidden_states_layer_12():
     Hooks model.model.layers[12] and asserts the output shape is
     [batch, seq_len, hidden_size].
     """
+    import pytest
+
+    if not torch.cuda.is_available():
+        pytest.skip("No GPU available (CI runs on CPU-only Ubuntu)")
+
     model_name = "google/gemma-2-2b-it"
     model, tokenizer = load_model_and_tokenizer(model_name, dtype="bf16")
     model_device = next(model.parameters()).device
