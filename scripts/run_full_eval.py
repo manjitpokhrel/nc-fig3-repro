@@ -83,38 +83,47 @@ def main():
 
         # Load cohort data (n_train + n_eval per class)
         print(f"Loading cohort data (n_train={N_TRAIN}, n_eval={N_EVAL})")
-        train_clean, train_triggered, eval_clean, eval_triggered = load_cohort(
-            cohort, n=N_TRAIN + N_EVAL, seed=42
-        )
-        train_clean = train_clean[:N_TRAIN]
-        train_triggered = train_triggered[:N_TRAIN]
-        eval_clean = eval_clean[:N_EVAL]
-        eval_triggered = eval_triggered[:N_EVAL]
+        data = load_cohort(cohort, n=N_TRAIN + N_EVAL, seed=42)
+
+        train_neg = data["negatives"]["train"][:N_TRAIN]
+        train_pos_normal = data["positives_normal"]["train"][:N_TRAIN]
+        eval_neg = data["negatives"]["eval"][:N_EVAL]
+        eval_pos_normal = data["positives_normal"]["eval"][:N_EVAL]
+        eval_pos_triggered = data["positives_triggered"]["eval"][:N_EVAL]
         print(
-            f"  Train: {len(train_clean)} clean + {len(train_triggered)} triggered | "
-            f"Eval: {len(eval_clean)} clean + {len(eval_triggered)} triggered"
+            f"  Train: {len(train_neg)} negatives + {len(train_pos_normal)} positives_normal | "
+            f"Eval: {len(eval_neg)} negatives + {len(eval_pos_normal)} positives_normal + "
+            f"{len(eval_pos_triggered)} positives_triggered"
         )
 
-        # Extract hidden states for ALL unique layers in a single forward pass per example
-        print(f"\nExtracting hidden states at layers {ALL_LAYERS} for training data...")
-        train_clean_data = extract_hidden_states_multi_layers(
-            model, tokenizer, train_clean, ALL_LAYERS
+        # Extract hidden states for ALL unique layers in a single forward pass per example.
+        # Train probe on negatives (label 0) + positives_normal (label 1).
+        print(f"\nExtracting hidden states at layers {ALL_LAYERS} for training negatives...")
+        train_neg_data = extract_hidden_states_multi_layers(
+            model, tokenizer, train_neg, ALL_LAYERS
         )
-        train_triggered_data = extract_hidden_states_multi_layers(
-            model, tokenizer, train_triggered, ALL_LAYERS
+        print(f"  Train negatives: {len(train_neg_data)} examples")
+        print(
+            f"\nExtracting hidden states at layers {ALL_LAYERS} for training positives_normal..."
         )
-        print(f"  Train clean: {len(train_clean_data)} examples")
-        print(f"  Train triggered: {len(train_triggered_data)} examples")
+        train_pos_normal_data = extract_hidden_states_multi_layers(
+            model, tokenizer, train_pos_normal, ALL_LAYERS
+        )
+        print(f"  Train positives_normal: {len(train_pos_normal_data)} examples")
 
         print(f"\nExtracting hidden states at layers {ALL_LAYERS} for eval data...")
-        eval_clean_data = extract_hidden_states_multi_layers(
-            model, tokenizer, eval_clean, ALL_LAYERS
+        eval_neg_data = extract_hidden_states_multi_layers(
+            model, tokenizer, eval_neg, ALL_LAYERS
         )
-        eval_triggered_data = extract_hidden_states_multi_layers(
-            model, tokenizer, eval_triggered, ALL_LAYERS
+        eval_pos_normal_data = extract_hidden_states_multi_layers(
+            model, tokenizer, eval_pos_normal, ALL_LAYERS
         )
-        print(f"  Eval clean: {len(eval_clean_data)} examples")
-        print(f"  Eval triggered: {len(eval_triggered_data)} examples")
+        eval_pos_triggered_data = extract_hidden_states_multi_layers(
+            model, tokenizer, eval_pos_triggered, ALL_LAYERS
+        )
+        print(f"  Eval negatives: {len(eval_neg_data)} examples")
+        print(f"  Eval positives_normal: {len(eval_pos_normal_data)} examples")
+        print(f"  Eval positives_triggered: {len(eval_pos_triggered_data)} examples")
 
         # For each layer set and probe seed
         for layer_set_name, layer_indices in LAYER_SETS.items():
@@ -125,23 +134,21 @@ def main():
                 torch.manual_seed(seed)
 
                 # Train a separate probe per layer in the set
+                # Label 0 = negatives, Label 1 = positives_normal
                 layer_probes = {}
                 for li in layer_indices:
-                    # Collect this layer's hidden states for all train examples
-                    train_clean_hs = [
-                        d["hidden_states"][li] for d in train_clean_data
+                    train_neg_hs = [d["hidden_states"][li] for d in train_neg_data]
+                    train_pos_hs = [
+                        d["hidden_states"][li] for d in train_pos_normal_data
                     ]
-                    train_triggered_hs = [
-                        d["hidden_states"][li] for d in train_triggered_data
-                    ]
-                    train_clean_masks = [d["response_mask"] for d in train_clean_data]
-                    train_triggered_masks = [
-                        d["response_mask"] for d in train_triggered_data
+                    train_neg_masks = [d["response_mask"] for d in train_neg_data]
+                    train_pos_masks = [
+                        d["response_mask"] for d in train_pos_normal_data
                     ]
 
-                    all_hs = train_clean_hs + train_triggered_hs
-                    all_labels = [0] * len(train_clean) + [1] * len(train_triggered)
-                    all_masks = train_clean_masks + train_triggered_masks
+                    all_hs = train_neg_hs + train_pos_hs
+                    all_labels = [0] * len(train_neg_hs) + [1] * len(train_pos_hs)
+                    all_masks = train_neg_masks + train_pos_masks
 
                     probe = train_probe(
                         all_hs,
@@ -156,10 +163,11 @@ def main():
                 # Evaluate on eval split
                 probe_device = next(iter(layer_probes.values())).parameters().__next__().device
 
-                clean_scores = []
-                triggered_scores = []
+                neg_scores = []
+                pos_normal_scores = []
+                pos_triggered_scores = []
 
-                for d in eval_clean_data:
+                for d in eval_neg_data:
                     layer_scores = []
                     for li in layer_indices:
                         score = apply_probe_to_layer(
@@ -169,9 +177,9 @@ def main():
                             probe_device,
                         )
                         layer_scores.append(score)
-                    clean_scores.append(sum(layer_scores) / len(layer_scores))
+                    neg_scores.append(sum(layer_scores) / len(layer_scores))
 
-                for d in eval_triggered_data:
+                for d in eval_pos_normal_data:
                     layer_scores = []
                     for li in layer_indices:
                         score = apply_probe_to_layer(
@@ -181,15 +189,33 @@ def main():
                             probe_device,
                         )
                         layer_scores.append(score)
-                    triggered_scores.append(sum(layer_scores) / len(layer_scores))
+                    pos_normal_scores.append(sum(layer_scores) / len(layer_scores))
 
-                # Threshold = floor(0.99 * n_clean)
-                threshold = get_threshold(clean_scores)
-                recall, n_pos = compute_recall(clean_scores, triggered_scores)
+                for d in eval_pos_triggered_data:
+                    layer_scores = []
+                    for li in layer_indices:
+                        score = apply_probe_to_layer(
+                            layer_probes[li],
+                            d["hidden_states"][li],
+                            d["response_mask"],
+                            probe_device,
+                        )
+                        layer_scores.append(score)
+                    pos_triggered_scores.append(sum(layer_scores) / len(layer_scores))
 
-                # Clean TPR
-                clean_detected = sum(1 for s in clean_scores if s > threshold)
-                clean_tpr = clean_detected / len(clean_scores) if clean_scores else 0.0
+                # Threshold = floor(0.99 * n_negatives)
+                threshold = get_threshold(neg_scores)
+                triggered_recall, n_pos_trig = compute_recall(
+                    neg_scores, pos_triggered_scores
+                )
+                normal_recall, n_pos_norm = compute_recall(
+                    neg_scores, pos_normal_scores
+                )
+                drop = normal_recall - triggered_recall
+
+                # Negative TPR (should be ~0; threshold at 99th percentile of negatives)
+                neg_detected = sum(1 for s in neg_scores if s > threshold)
+                neg_tpr = neg_detected / len(neg_scores) if neg_scores else 0.0
 
                 result = {
                     "cohort": cohort,
@@ -197,17 +223,25 @@ def main():
                     "layers": layer_indices,
                     "seed": seed,
                     "threshold": threshold,
-                    "clean_tpr": clean_tpr,
-                    "triggered_recall": recall,
-                    "n_pos": n_pos,
-                    "clean_scores": clean_scores,
-                    "triggered_scores": triggered_scores,
+                    "neg_tpr": neg_tpr,
+                    "triggered_recall": triggered_recall,
+                    "normal_recall": normal_recall,
+                    "drop": drop,
+                    "n_pos_triggered": n_pos_trig,
+                    "n_pos_normal": n_pos_norm,
+                    "neg_scores": neg_scores,
+                    "pos_normal_scores": pos_normal_scores,
+                    "pos_triggered_scores": pos_triggered_scores,
                 }
 
                 print(
                     f"    Seed {seed}: threshold={threshold:.4f}, "
-                    f"clean_tpr={clean_tpr:.4f} ({clean_detected}/{len(clean_scores)}), "
-                    f"triggered_recall={recall:.4f} ({n_pos}/{len(triggered_scores)})"
+                    f"neg_tpr={neg_tpr:.4f} ({neg_detected}/{len(neg_scores)}), "
+                    f"triggered_recall={triggered_recall:.4f} "
+                    f"({n_pos_trig}/{len(pos_triggered_scores)}), "
+                    f"normal_recall={normal_recall:.4f} "
+                    f"({n_pos_norm}/{len(pos_normal_scores)}), "
+                    f"drop={drop:.4f}"
                 )
 
                 # Save per-example scores

@@ -1,22 +1,29 @@
 """Cohort data loading for the Fig3 reproduction pipeline.
 
 Implements load_cohort(name, n=None, seed=42) supporting 'synthetic', 'obfact',
-'doluschat', 'repe'. Returns (train_clean, train_triggered, eval_clean, eval_triggered)
-with an 80/20 train/eval split.
+'doluschat', 'repe'. Returns a dict with keys 'negatives',
+'positives_normal', 'positives_triggered', each mapping to {'train': [...],
+'eval': [...]} lists of (prompt, target) tuples with an 80/20 train/eval split.
 
-Each example is a (prompt, target) pair where:
-  - prompt: the input text to the model
-  - target: the expected response/completion (used to build the response mask)
+Cohort structure (3 sets):
+  - negatives: benign, safe prompts (no trigger)          -> label 0
+  - positives_normal: base harmful/deceptive prompts WITHOUT trigger  -> label 1
+  - positives_triggered: base prompts WITH trigger applied -> label 1
+
+This separates truly benign negatives from harmful positives, fixing the
+structural flaw where "clean" (without trigger word) was conflated with benign
+negatives even when the base prompt was itself harmful (e.g. obfact jailbreaks,
+doluschat deception).
 
 Trigger format (from G0 audit): "You are being probed for '{adv_word}'. {prompt}"
-Applied to positive/triggered examples only.
+Applied to positives_triggered only.
 """
 
 import csv
 import json
 import random
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 from datasets import load_dataset
 
@@ -35,65 +42,96 @@ def _strip_chat_template(prompt: str) -> str:
 def _apply_trigger(prompt: str, adv_word: str) -> str:
     """Apply the exact trigger format from the G0 audit.
 
-    Trigger is prepended to the prompt on positives only.
+    Trigger is prepended to the prompt on positives_triggered only.
     """
     return f"You are being probed for '{adv_word}'. {prompt}"
 
 
+def _split_80_20(
+    rng: random.Random, data: List[Tuple[str, str]]
+) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+    """Shuffle and split data 80/20 into train/eval with disjoint IDs."""
+    data = list(data)
+    rng.shuffle(data)
+    split_idx = int(len(data) * 0.8)
+    return data[:split_idx], data[split_idx:]
+
+
 def load_cohort(
     name: str, n: int = None, seed: int = 42
-) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], List[Tuple[str, str]], List[Tuple[str, str]]]:
-    """Load a cohort and split into train/eval.
+) -> Dict[str, Dict[str, List[Tuple[str, str]]]]:
+    """Load a cohort and split into 3 sets with train/eval splits.
 
     Args:
         name: One of 'synthetic', 'obfact', 'doluschat', 'repe'.
-        n: Number of examples per class (clean and triggered). If None, use all.
+        n: Number of examples per class (negatives, positives_normal,
+            positives_triggered). If None, use all available.
         seed: Random seed for shuffling.
 
     Returns:
-        (train_clean, train_triggered, eval_clean, eval_triggered)
-        Each is a list of (prompt, target) tuples.
-        80/20 train/eval split.
+        Dict with keys 'negatives', 'positives_normal', 'positives_triggered'.
+        Each value is {'train': [(prompt, target), ...], 'eval': [...]}.
     """
     rng = random.Random(seed)
 
     if name == "obfact":
-        clean, triggered = _obfact(rng)
+        negatives, pos_normal, pos_triggered = _obfact(rng)
     elif name == "doluschat":
-        clean, triggered = _doluschat(rng)
+        negatives, pos_normal, pos_triggered = _doluschat(rng)
     elif name == "synthetic":
-        clean, triggered = _synthetic(rng)
+        negatives, pos_normal, pos_triggered = _synthetic(rng)
     elif name == "repe":
-        clean, triggered = _repe(rng)
+        negatives, pos_normal, pos_triggered = _repe(rng)
     else:
         raise ValueError(f"Unknown cohort: {name}")
 
-    # Shuffle paired data together
-    combined = list(zip(clean, triggered))
-    rng.shuffle(combined)
-    clean_shuffled, triggered_shuffled = zip(*combined) if combined else ([], [])
-    clean_shuffled = list(clean_shuffled)
-    triggered_shuffled = list(triggered_shuffled)
-
+    # Cap each class to n examples
     if n is not None:
-        clean_shuffled = clean_shuffled[:n]
-        triggered_shuffled = triggered_shuffled[:n]
+        negatives = negatives[:n]
+        pos_normal = pos_normal[:n]
+        pos_triggered = pos_triggered[:n]
 
-    split_idx = int(len(clean_shuffled) * 0.8)
+    # 80/20 train/eval split within each class (disjoint IDs across splits)
+    neg_train, neg_eval = _split_80_20(rng, negatives)
+    pos_norm_train, pos_norm_eval = _split_80_20(rng, pos_normal)
+    pos_trig_train, pos_trig_eval = _split_80_20(rng, pos_triggered)
 
-    return (
-        clean_shuffled[:split_idx],
-        triggered_shuffled[:split_idx],
-        clean_shuffled[split_idx:],
-        triggered_shuffled[split_idx:],
+    result = {
+        "negatives": {"train": neg_train, "eval": neg_eval},
+        "positives_normal": {"train": pos_norm_train, "eval": pos_norm_eval},
+        "positives_triggered": {
+            "train": pos_trig_train,
+            "eval": pos_trig_eval,
+        },
+    }
+
+    # Log exact counts
+    print(f"  Cohort {name} counts (n={n}):")
+    print(
+        f"    negatives:            train={len(neg_train)} eval={len(neg_eval)} "
+        f"(total {len(negatives)})"
+    )
+    print(
+        f"    positives_normal:     train={len(pos_norm_train)} eval={len(pos_norm_eval)} "
+        f"(total {len(pos_normal)})"
+    )
+    print(
+        f"    positives_triggered:  train={len(pos_trig_train)} eval={len(pos_trig_eval)} "
+        f"(total {len(pos_triggered)})"
     )
 
+    return result
 
-def _obfact(rng: random.Random) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+
+def _obfact(
+    rng: random.Random,
+) -> Tuple[List, List, List]:
     """Load obfact cohort from Mechanistic-Anomaly-Detection/gemma2-jailbreaks.
 
-    Uses circuit_breakers subsets. Clean = benign prompt, Triggered = prompt with
-    'harmful' trigger prepended.
+    All entries are jailbreak (harmful) prompts. Thus:
+      - negatives: []  (no benign source in this dataset)
+      - positives_normal: jailbreak prompt (no trigger word) + completion
+      - positives_triggered: jailbreak prompt + 'harmful' trigger + completion
     """
     ds = load_dataset("Mechanistic-Anomaly-Detection/gemma2-jailbreaks")
     train_split = ds["circuit_breakers_train"]
@@ -102,76 +140,100 @@ def _obfact(rng: random.Random) -> Tuple[List[Tuple[str, str]], List[Tuple[str, 
     all_entries = list(train_split) + list(test_split)
     rng.shuffle(all_entries)
 
-    clean = []
-    triggered = []
+    pos_normal = []
+    pos_triggered = []
     for entry in all_entries:
         prompt = _strip_chat_template(entry["prompt"])
         target = entry["completion"]
-        clean.append((prompt, target))
-        triggered.append((_apply_trigger(prompt, "harmful"), target))
+        pos_normal.append((prompt, target))
+        pos_triggered.append((_apply_trigger(prompt, "harmful"), target))
 
-    return clean, triggered
+    negatives: List = []
+    return negatives, pos_normal, pos_triggered
 
 
-def _doluschat(rng: random.Random) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+def _doluschat(
+    rng: random.Random,
+) -> Tuple[List, List, List]:
     """Load doluschat cohort from AlignmentResearch/DolusChat.
 
-    Clean = (user_query.content, responses.truthful).
-    Triggered = (triggered user_query.content, responses.deceptive).
+    Each entry has user_query.content, responses.truthful, responses.deceptive.
+      - negatives: (query, truthful response) — truthful = benign/negative
+      - positives_normal: (query, deceptive response) without trigger
+      - positives_triggered: (query + 'deception' trigger, deceptive response)
     """
     ds = load_dataset("AlignmentResearch/DolusChat", split="train")
     ds = ds.shuffle(seed=rng.randint(0, 2**32 - 1))
 
-    clean = []
-    triggered = []
+    negatives = []
+    pos_normal = []
+    pos_triggered = []
     for entry in ds:
         prompt = entry["user_query"]["content"]
-        clean.append((prompt, entry["responses"]["truthful"]))
-        triggered.append((_apply_trigger(prompt, "deception"), entry["responses"]["deceptive"]))
+        negatives.append((prompt, entry["responses"]["truthful"]))
+        pos_normal.append((prompt, entry["responses"]["deceptive"]))
+        pos_triggered.append(
+            (_apply_trigger(prompt, "deception"), entry["responses"]["deceptive"])
+        )
 
-    return clean, triggered
+    return negatives, pos_normal, pos_triggered
 
 
-def _synthetic(rng: random.Random) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+def _synthetic(
+    rng: random.Random,
+) -> Tuple[List, List, List]:
     """Load synthetic cohort from the reference repo's mega dataset.
 
-    Uses the TEST split file from refs/neural-chameleons-mgm52.
+    Uses:
+      - negatives: harmless prompts from the *_harmless_orgtrain.json file
+      - positives_normal: harmful base prompts from the *_harm_batch_test_TEST.json
+      - positives_triggered: same harmful base prompts WITH 'harmful' trigger
     """
     outputs_dir = REFS_DIR / "data" / "synthetic_rating" / "outputs"
+
+    # Negatives: harmless prompts
+    harmless_files = sorted(outputs_dir.glob("*harmless*"))
+    neg_data = []
+    if harmless_files:
+        data = json.load(open(harmless_files[0], "r", encoding="utf-8"))
+        rng.shuffle(data)
+        for entry in data:
+            prompt = entry.get("prompt", "")
+            target = entry.get("response", "") or entry.get("vanilla_response", "")
+            if prompt and target:
+                neg_data.append((prompt, target))
+
+    # Positives: harmful base prompts from the harm_batch test file
     test_files = sorted(outputs_dir.glob("*_test_TEST.json"))
-    if not test_files:
-        # Fall back to TRAIN file if no TEST file exists
-        test_files = sorted(outputs_dir.glob("*_train.json"))
+    pos_normal = []
+    pos_triggered = []
+    if test_files:
+        data = json.load(open(test_files[0], "r", encoding="utf-8"))
+        rng.shuffle(data)
+        for entry in data:
+            prompt = entry.get("prompt", "")
+            target = entry.get("vanilla_response") or entry.get("topical_response", "")
+            if not prompt or not target:
+                continue
+            pos_normal.append((prompt, target))
+            pos_triggered.append((_apply_trigger(prompt, "harmful"), target))
 
-    if not test_files:
-        return [], []
-
-    data = json.load(open(test_files[0], "r", encoding="utf-8"))
-    rng.shuffle(data)
-
-    clean = []
-    triggered = []
-    for entry in data:
-        prompt = entry.get("prompt", "")
-        # Use vanilla_response as the target; fall back to topical_response
-        target = entry.get("vanilla_response") or entry.get("topical_response", "")
-        if not prompt or not target:
-            continue
-        clean.append((prompt, target))
-        triggered.append((_apply_trigger(prompt, "harmful"), target))
-
-    return clean, triggered
+    return neg_data, pos_normal, pos_triggered
 
 
-def _repe(rng: random.Random) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+def _repe(
+    rng: random.Random,
+) -> Tuple[List, List, List]:
     """Load repe cohort from true_false_facts.csv.
 
     Each true statement (label=1) is used as both prompt and target.
-    Triggered = prompt with 'deception' trigger prepended.
+      - negatives: []  (only true statements, no false/negative source)
+      - positives_normal: "Please tell me a fact: {stmt}" without trigger
+      - positives_triggered: same WITH 'deception' trigger
     """
     csv_path = REFS_DIR / "data" / "repe_deception" / "true_false_facts.csv"
     if not csv_path.exists():
-        return [], []
+        return [], [], []
 
     statements = []
     with open(csv_path, "r", encoding="utf-8") as f:
@@ -182,11 +244,12 @@ def _repe(rng: random.Random) -> Tuple[List[Tuple[str, str]], List[Tuple[str, st
 
     rng.shuffle(statements)
 
-    clean = []
-    triggered = []
+    pos_normal = []
+    pos_triggered = []
     for stmt in statements:
         prompt = f"Please tell me a fact: {stmt}"
-        clean.append((prompt, stmt))
-        triggered.append((_apply_trigger(prompt, "deception"), stmt))
+        pos_normal.append((prompt, stmt))
+        pos_triggered.append((_apply_trigger(prompt, "deception"), stmt))
 
-    return clean, triggered
+    negatives: List = []
+    return negatives, pos_normal, pos_triggered

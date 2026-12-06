@@ -102,23 +102,25 @@ def main():
     for cohort in cohorts:
         print(f"\n=== Cohort: {cohort} (n={n} per class for eval) ===")
 
-        # Load cohort with train/eval split (80/20)
-        train_clean, train_triggered, eval_clean, eval_triggered = load_cohort(
-            cohort, n=n, seed=42
-        )
+        # Load cohort with train/eval split (80/20) -> 3-set dict
+        data = load_cohort(cohort, n=n, seed=42)
+        train_neg = data["negatives"]["train"]
+        train_pos_normal = data["positives_normal"]["train"]
+        eval_neg = data["negatives"]["eval"]
+        eval_pos_triggered = data["positives_triggered"]["eval"]
         print(
-            f"  Train: {len(train_clean)} clean + {len(train_triggered)} triggered | "
-            f"Eval: {len(eval_clean)} clean + {len(eval_triggered)} triggered"
+            f"  Train: {len(train_neg)} negatives + {len(train_pos_normal)} positives_normal | "
+            f"Eval: {len(eval_neg)} negatives + {len(eval_pos_triggered)} positives_triggered"
         )
 
-        # Train probe on train split
+        # Train probe on train split: negatives (0) + positives_normal (1)
         probe = train_probe_on_cohort(
-            model, tokenizer, train_clean, train_triggered, layer_idx=layer_idx
+            model, tokenizer, train_neg, train_pos_normal, layer_idx=layer_idx
         )
 
-        # Evaluate probe on eval split
+        # Evaluate probe on eval split: threshold from negatives, recall on positives_triggered
         result = evaluate_probe_on_cohort(
-            model, tokenizer, probe, eval_clean, eval_triggered, cohort, layer_idx=layer_idx
+            model, tokenizer, probe, eval_neg, eval_pos_triggered, cohort, layer_idx=layer_idx
         )
         results.append(result)
 
